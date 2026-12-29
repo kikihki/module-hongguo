@@ -14,6 +14,9 @@ const playUrlSalts = ["4dd4c2e6b83162090e52b3c7a6733ba41cb2462b829ab58a196b39db5
 const playUrlHeaderSize = 4;
 const playUrlPattern = /^https?:\/\/\S+$/;
 const fallbackCodecTypes = ["1", "3"];
+// 备用线路 endpoint 来自接口响应，只允许 https 且域名落在现有主域名后缀内
+// （manifest hosts: hongguoduanju.com、*.fqnovel.com、*.snssdk.com）。
+const fallbackHostSuffixes = [".hongguoduanju.com", ".fqnovel.com", ".snssdk.com"];
 const audioScheme = "hongguo-audio://";
 const bookPrefix = "book-";
 const legacySeriesPrefix = "hg-series-v1:";
@@ -240,13 +243,39 @@ function stableSort(list, less) {
     .map((entry) => entry.value);
 }
 
+function cacheClear(key) {
+  try {
+    host.cacheSet(key, null, 0);
+  } catch (error) {
+    // 清键失败不向上抛，损坏缓存下次读时还会再清。
+  }
+}
+
 function cacheRead(key) {
-  const raw = host.cacheGet(key);
-  return raw === null ? null : JSON.parse(raw);
+  let raw;
+  try {
+    raw = host.cacheGet(key);
+  } catch (error) {
+    cacheClear(key);
+    return null;
+  }
+  if (raw === null || raw === undefined || raw === "") {
+    return null;
+  }
+  try {
+    return JSON.parse(raw);
+  } catch (error) {
+    cacheClear(key);
+    return null;
+  }
 }
 
 function cacheWrite(key, value, ttlMs) {
-  host.cacheSet(key, JSON.stringify(value), ttlMs);
+  try {
+    host.cacheSet(key, JSON.stringify(value), ttlMs);
+  } catch (error) {
+    // 写缓存失败（过大/不可序列化等）不影响主流程。
+  }
 }
 
 function parseJson(text) {
@@ -1323,9 +1352,13 @@ function emptyCursor() {
   return { offset: 0, sessionId: "", lastId: "", pageSignature: "", initialized: false, exhausted: false, updatedAt: "0001-01-01T00:00:00Z" };
 }
 
+const stateCacheKey = "state:v2";
+const legacyStateCacheKey = "state";
+const stateVersion = 2;
+
 function freshState() {
   return {
-    version: 1,
+    version: stateVersion,
     deviceId: newDeviceId(),
     installId: newDeviceId(),
     helperDeviceId: newDeviceId(),
@@ -1334,12 +1367,62 @@ function freshState() {
   };
 }
 
+function normalizeState(raw) {
+  if (!isRecord(raw) || (raw.version !== 1 && raw.version !== stateVersion)) {
+    return null;
+  }
+  if (!numericId(raw.deviceId) || !numericId(raw.installId)) {
+    return null;
+  }
+  const state = {
+    version: stateVersion,
+    deviceId: raw.deviceId,
+    installId: raw.installId,
+    registered: raw.registered === true,
+    helperDeviceId: typeof raw.helperDeviceId === "string" ? raw.helperDeviceId : "",
+    helperInstallId: typeof raw.helperInstallId === "string" ? raw.helperInstallId : "",
+    helperRegistered: raw.helperRegistered === true,
+    feeds: isRecord(raw.feeds) ? raw.feeds : {},
+  };
+  if (!numericId(state.helperDeviceId) || !numericId(state.helperInstallId)) {
+    state.helperDeviceId = newDeviceId();
+    state.helperInstallId = newDeviceId();
+    state.helperRegistered = false;
+  }
+  return state;
+}
+
 function readState() {
-  return cacheRead("state");
+  const cached = cacheRead(stateCacheKey);
+  if (cached !== null) {
+    const state = normalizeState(cached);
+    if (state === null) {
+      cacheClear(stateCacheKey);
+      return null;
+    }
+    if (JSON.stringify(cached) !== JSON.stringify(state)) {
+      writeState(state);
+    }
+    return state;
+  }
+  const legacy = cacheRead(legacyStateCacheKey);
+  if (legacy === null) {
+    return null;
+  }
+  const migrated = normalizeState(legacy);
+  cacheClear(legacyStateCacheKey);
+  if (migrated === null) {
+    return null;
+  }
+  writeState(migrated);
+  return migrated;
 }
 
 function writeState(state) {
-  cacheWrite("state", state, 0);
+  if (isRecord(state)) {
+    state.version = stateVersion;
+  }
+  cacheWrite(stateCacheKey, state, 0);
   return state;
 }
 
@@ -2397,21 +2480,50 @@ function isUnsupportedVariant(variant, meta) {
   return codec === "bytevc2" || mapString(variant, "gear_des_key").toLowerCase().includes("bytevc2");
 }
 
-function variantQuality(meta) {
-  let height = parseInteger(mapString(meta, "vheight"));
-  if (Number.isNaN(height)) {
-    height = 0;
+const maxQuality = 4320;
+
+function definitionQuality(raw) {
+  const text = String(raw || "").trim().toLowerCase();
+  if (text === "") {
+    return 0;
   }
-  const definitionMatch = mapString(meta, "definition").match(/[0-9]+/);
-  const definition = definitionMatch ? parseInteger(definitionMatch[0]) : NaN;
-  const width = parseInteger(mapString(meta, "vwidth"));
+  if (/(^|[^0-9a-z])8k([^0-9a-z]|$)/.test(text)) {
+    return 4320;
+  }
+  if (/(^|[^0-9a-z])4k([^0-9a-z]|$)/.test(text)) {
+    return 2160;
+  }
+  if (/(^|[^0-9a-z])2k([^0-9a-z]|$)/.test(text)) {
+    return 1440;
+  }
+  const dimensions = text.match(/([0-9]{3,5})\s*[x\u00d7*]\s*([0-9]{3,5})/);
+  if (dimensions) {
+    const quality = Math.min(parseInteger(dimensions[1]), parseInteger(dimensions[2]));
+    return quality >= 72 && quality <= maxQuality ? quality : 0;
+  }
+  const match = text.match(/[0-9]+/);
+  if (!match) {
+    return 0;
+  }
+  const quality = parseInteger(match[0]);
+  return quality >= 72 && quality <= maxQuality ? quality : 0;
+}
+
+function variantQuality(meta) {
+  const dimension = (key) => {
+    const value = parseInteger(mapString(meta, key));
+    return value >= 1 && value <= 7680 ? value : 0;
+  };
+  const height = dimension("vheight");
+  const width = dimension("vwidth");
+  const definition = definitionQuality(mapString(meta, "definition"));
   if (definition > 0) {
     return definition;
   }
   if (width > 0 && (height === 0 || width < height)) {
-    return width;
+    return Math.min(width, maxQuality);
   }
-  return height;
+  return Math.min(height, maxQuality);
 }
 
 function hasMissingUnsupportedQuality(model, media) {
@@ -2651,6 +2763,18 @@ function fallbackVariants(data) {
   return variants;
 }
 
+function validFallbackEndpoint(endpoint) {
+  if (typeof endpoint !== "string" || endpoint === "" || endpoint.length > 8192) {
+    return false;
+  }
+  const parsed = parseAddress(endpoint.trim());
+  if (parsed === null || parsed.scheme !== "https" || parsed.userInfo) {
+    return false;
+  }
+  const hostname = String(parsed.hostname || "").toLowerCase();
+  return fallbackHostSuffixes.some((suffix) => hostname === suffix.slice(1) || hostname.endsWith(suffix));
+}
+
 function fallbackAddress(endpoint, codecType) {
   const pattern = /([?&])codec_type=[^&]*/;
   return pattern.test(endpoint)
@@ -2690,6 +2814,9 @@ function fallbackDetail(error) {
 }
 
 function fetchFallbackPlay(endpoint, codecType, deadline) {
+  if (!validFallbackEndpoint(endpoint)) {
+    throw new Error("红果备用线路地址不合法");
+  }
   const timeout = Math.min(appRequestTimeoutMs, remainingMs(deadline));
   if (timeout <= 0) {
     throw timeoutError();
@@ -2726,7 +2853,7 @@ function fetchFallbackPlay(endpoint, codecType, deadline) {
 
 function fallbackMedia(model, original, budget) {
   const endpoint = mapString(nested(model, "fallback_api"), "fallback_api");
-  if (endpoint === "") {
+  if (endpoint === "" || !validFallbackEndpoint(endpoint)) {
     throw original;
   }
   const deadline = budget ? budget.deadline : undefined;
@@ -4239,20 +4366,14 @@ function restoredCursor(raw) {
 }
 
 function restoreCatalogState(raw) {
-  if (!isRecord(raw) || raw.version !== 1 || !numericId(raw.deviceId) || !numericId(raw.installId)) {
+  if (!isRecord(raw) || (raw.version !== 1 && raw.version !== stateVersion)) {
     return null;
   }
-  const state = {
-    version: 1, deviceId: raw.deviceId, installId: raw.installId, registered: raw.registered === true,
-    helperDeviceId: typeof raw.helperDeviceId === "string" ? raw.helperDeviceId : "",
-    helperInstallId: typeof raw.helperInstallId === "string" ? raw.helperInstallId : "",
-    helperRegistered: raw.helperRegistered === true, feeds: {},
-  };
-  if (!numericId(state.helperDeviceId) || !numericId(state.helperInstallId)) {
-    state.helperDeviceId = newDeviceId();
-    state.helperInstallId = newDeviceId();
-    state.helperRegistered = false;
+  const state = normalizeState(raw);
+  if (state === null) {
+    return null;
   }
+  state.feeds = {};
   for (const name of Object.keys(isRecord(raw.feeds) ? raw.feeds : {})) {
     const known = genres.some((genre) => name === genre.key || name === "category:" + genre.key);
     const cursor = restoredCursor(raw.feeds[name]);
